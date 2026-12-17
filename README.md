@@ -1,50 +1,67 @@
-# `musetalk-rs` — Real-Time Latent Space Lip Synchronization Engine in Pure Rust
+# `musetalk-rs`
 
-[![CI](https://github.com/bhubbard/musetalk-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/bhubbard/musetalk-rs/actions/workflows/ci.yml)
-[![Interactive Studio](https://img.shields.io/badge/Interactive_Studio-code.brandonhubbard.com%2Fmusetalk--rs-2b5cff?style=flat-square)](https://code.brandonhubbard.com/musetalk-rs/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg?style=flat-square)](LICENSE)
-
-**`musetalk-rs`** is a zero-Python, memory-safe Rust port of Tencent's [**MuseTalk**](https://github.com/TMElyralab/MuseTalk) real-time high-fidelity latent-space lip-synchronization pipeline. Instead of iterative diffusion denoising across 20–50 steps, `musetalk-rs` performs **single-step latent inpainting** inside the $4 \times 32 \times 32$ `sd-vae-ft-mse` latent space ($256 \times 256$ RGB crop downscaled by $8\times$), conditioned on 384-dimensional `whisper-tiny` phonemic feature embeddings and vertical `bbox_shift` mouth-center calibration.
-
----
-
-## Core Architecture (`musetalk-core` + `musetalk-cli`)
-
-1. **VAE Latent Tensor & Cosine-Feathered Inpainting Mask (`crates/musetalk-core/src/latent.rs`)**
-   - `LatentTensor`: Contiguous $4 \times 32 \times 32$ latent space representation with zero-allocation slice-fill lower-half masking (`mask_lower_half`) and spatial blending (`blend_inpainted`).
-   - `LatentMaskGenerator`: Generates binary (`create_latent_mask`) and cosine-feathered (`create_feathered_latent_mask`) $32 \times 32$ latent transition masks to eliminate horizontal cheek/jaw seams during single-step VAE decoding.
-2. **Whisper 16 kHz Audio Feature Extractor (`crates/musetalk-core/src/audio.rs`)**
-   - `WhisperAudioProcessor`: Native PCM WAV loading (`hound`), linear resampling to $16,000\text{ Hz}$, and 2-second receptive-field Hamming-windowed spectral projection into 384-dimensional `whisper-tiny` frame embeddings (`extract_whisper_features`).
-3. **Spatial-Audio Cross-Attention (`crates/musetalk-core/src/attention.rs`)**
-   - `SpatialAudioAttention::compute_attention_weights`: Scaled dot-product cross-attention ($\text{Attention}(Q_v, K_a, V_a) = \text{softmax}(Q_v K_a^T / \sqrt{d_k})$) between UNet spatial visual tokens and Whisper audio context tokens.
-4. **Face Bounding Box Shift & Temporal EMA Smoothing (`crates/musetalk-core/src/face.rs`)**
-   - `FaceBounding::apply_shift`: Applies MuseTalk's signature `bbox_shift` vertical offset (in pixels) to adjust mouth openness bias prior to $256 \times 256$ affine cropping.
-   - `FaceBounding::compute_iou` & `smooth_trajectory`: Computes frame-to-frame bounding box IoU and stabilizes face tracking jitter using an exponential moving average (EMA).
-5. **SafeTensors Checkpoint Inspector (`crates/musetalk-core/src/weights.rs`)**
-   - Zero-copy header inspection of `.safetensors` UNet and VAE checkpoints (`WeightsManager::inspect_checkpoint`).
-
----
-
-## CLI Usage
+Pure-Rust inference for Tencent's [MuseTalk v1.5](https://github.com/TMElyralab/MuseTalk): re-sync the mouth of a talking-head video to new audio. Built on [candle](https://github.com/huggingface/candle) (Metal / CUDA / CPU) and [tract](https://github.com/sonos/tract) (face detection). No Python.
 
 ```bash
-# Run real-time latent lip-sync pipeline with vertical bbox_shift calibration
-cargo run --release -p musetalk-cli -- sync \
-  --video input_face.mp4 \
-  --audio speech_16k.wav \
-  --output results/musetalk_out.mp4 \
-  --bbox-shift -5 \
-  --batch-size 8
+scripts/download_weights.sh models            # ~3.5 GB from Hugging Face
+cargo build --release --features musetalk-cli/metal   # or /cuda, or none for CPU
 
-# Inspect a 16kHz WAV track or SafeTensors checkpoint
-cargo run --release -p musetalk-cli -- inspect models/musetalk/pytorch_model.safetensors
-
-# Run Whisper 384-D audio extraction & 4x32x32 latent masking benchmark
-cargo run --release -p musetalk-cli -- bench
+./target/release/musetalk sync \
+  --video base.mp4 --audio speech.wav --output out.mp4 \
+  --models models --cache-dir .musetalk-cache --fp16
 ```
 
----
+## Pipeline
 
-## Performance Benchmarks vs. Upstream Python (`TMElyralab/MuseTalk`)
+Matches upstream `scripts/inference.py` (`--version v15`) step by step:
 
-See [`BENCHMARKS.md`](BENCHMARKS.md) for full methodology and hardware telemetry (**46.8x aggregate speedup** on CPU pre/post-processing and latent masking).
+| Stage | Implementation |
+|---|---|
+| Audio | ffmpeg → 16 kHz mono; Hugging Face `WhisperFeatureExtractor`-equivalent log-mel (30 s windows, Slaney mel, reflect-padded STFT) |
+| Audio features | Whisper-tiny encoder, all 5 hidden states, windowed to `[T, 50, 384]` per video frame (±2 frames), sinusoidal positional encoding |
+| Face crop | YuNet face detector → MuseTalk crop (jaw width; `nose − (chin − nose)` to chin; `+10 px` margin), temporal smoothing |
+| Latents | 256×256 crop → SD-VAE (`sd-vae-ft-mse`): masked-lower-half latents ⊕ reference latents → `[N, 8, 32, 32]` |
+| Generation | MuseTalk UNet (SD-1.x UNet, 8→4 channels, 384-d cross-attention), single step at `t = 0` |
+| Decode + blend | SD-VAE decode → resize → paste lower face with blurred mask (upstream `get_image`, expand 1.5, upper-boundary 0.5) |
+| Output | Ping-pong loops the base frames to the audio length; H.264 CRF 18 + AAC via ffmpeg |
+
+### Commands
+
+| Command | Purpose |
+|---|---|
+| `sync` | Lip-sync a video or still image to audio |
+| `detect` | Face detection only; writes a preview PNG with the crop box (use to check framing / `--bbox-shift`) |
+| `bench` | Per-stage timings plus a parity check of the fast VAE against candle's stock `AutoEncoderKL` |
+| `inspect` / `convert` | List checkpoint tensors; convert `.pth` → `.safetensors` |
+
+`--cache-dir` stores face boxes and VAE latents per base video, so generating many videos from one base clip skips detection and encoding after the first run.
+
+## Performance (Apple M3 Pro, 18 GB, Metal)
+
+| Stage | ms / frame |
+|---|---|
+| UNet (batch 8, fp16) | 202 |
+| VAE decode, fast path (fp16) | 617 |
+| VAE decode, candle stock `AutoEncoderKL` | 1,190–1,400 |
+| VAE encode ×2 (prep only; cached) | 655 |
+| Whisper | <1 |
+
+End-to-end: **1.2 output fps** with `--fp16` and a warm cache (8 s clip in 167 s). A 60 s video takes about 21 minutes on this machine. See [BENCHMARKS.md](BENCHMARKS.md).
+
+The fast VAE (`fastvae.rs`) computes stride-1 3×3 convolutions as nine contiguous GEMMs over row-offset views of a channels-last padded image. This avoids candle's Metal im2col, which is bound by strided copies. Parity with candle's VAE: max abs diff **9e-6** in fp32 (decode).
+
+## Differences from upstream
+
+- **Face landmarks:** upstream uses DWPose 68-point landmarks and S3FD detection. This port uses YuNet (5 landmarks + box) and approximates landmark 29 (nose bridge) and the chin. Check framing with `musetalk detect`.
+- **Blend mask:** upstream uses a BiSeNet face parser ("jaw" mode). This port uses an ellipse inscribed in the face box, with the same lower-half cut and Gaussian feathering. Porting BiSeNet is the main remaining fidelity item.
+- **Frame rate:** input video is resampled to 25 fps (MuseTalk's training rate).
+
+## Verification
+
+- `cargo test`: mel filter bank, log-mel normalisation, positional encoding, crop geometry, blend mask, smoothing.
+- `musetalk bench`: numerical parity of the fast VAE vs candle's reference VAE on the real weights.
+- `cargo run --release -p musetalk-core --example sync_check -- <models> <audio> <base.mp4> <synced.mp4>`: crude audio-loudness ↔ mouth-darkness correlation. It is a weak proxy; real footage scores low on it too, so use it only as a smoke test and review output visually.
+
+## License
+
+MIT (this port). Model weights are under their own licenses: MuseTalk (MIT; check the model card), SD-VAE (CreativeML OpenRAIL-M), Whisper (MIT), YuNet (MIT).

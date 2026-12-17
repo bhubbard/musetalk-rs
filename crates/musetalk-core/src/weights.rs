@@ -1,38 +1,51 @@
-use anyhow::{Context, Result};
-use safetensors::SafeTensors;
-use serde::{Deserialize, Serialize};
-use std::fs::File;
-use std::io::Read;
+//! Checkpoint inspection and `.pth` -> `.safetensors` conversion.
+
+use anyhow::{bail, Context, Result};
+use candle_core::Device;
+use std::collections::HashMap;
 use std::path::Path;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ModelWeightInfo {
+#[derive(Debug, Clone)]
+pub struct TensorInfo {
     pub name: String,
     pub shape: Vec<usize>,
     pub dtype: String,
 }
 
-pub struct WeightsManager;
-
-impl WeightsManager {
-    pub fn inspect_checkpoint<P: AsRef<Path>>(path: P) -> Result<Vec<ModelWeightInfo>> {
-        let mut file = File::open(path.as_ref())
-            .with_context(|| format!("Failed to open checkpoint {:?}", path.as_ref()))?;
-        let mut buffer = Vec::new();
-        file.read_to_end(&mut buffer)?;
-
-        let tensors = SafeTensors::deserialize(&buffer)
-            .with_context(|| "Failed to parse SafeTensors checkpoint")?;
-
-        let mut infos = Vec::new();
-        for (name, view) in tensors.tensors() {
-            infos.push(ModelWeightInfo {
-                name,
-                shape: view.shape().to_vec(),
-                dtype: format!("{:?}", view.dtype()),
-            });
+/// List tensors in a `.safetensors` or PyTorch `.pth/.pt/.bin` checkpoint.
+pub fn inspect(path: &Path) -> Result<Vec<TensorInfo>> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let mut out: Vec<TensorInfo> = match ext {
+        "safetensors" => {
+            let t = candle_core::safetensors::load(path, &Device::Cpu)?;
+            t.into_iter()
+                .map(|(name, t)| TensorInfo {
+                    name,
+                    shape: t.dims().to_vec(),
+                    dtype: format!("{:?}", t.dtype()),
+                })
+                .collect()
         }
-        infos.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(infos)
-    }
+        "pth" | "pt" | "bin" => candle_core::pickle::read_pth_tensor_info(path, false, None)?
+            .into_iter()
+            .map(|i| TensorInfo {
+                name: i.name,
+                shape: i.layout.shape().dims().to_vec(),
+                dtype: format!("{:?}", i.dtype),
+            })
+            .collect(),
+        other => bail!("unsupported checkpoint format .{other}"),
+    };
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+/// Convert a PyTorch pickle checkpoint to safetensors (faster, mmap-able loading).
+pub fn convert_to_safetensors(input: &Path, output: &Path) -> Result<usize> {
+    let tensors = candle_core::pickle::read_all(input)
+        .with_context(|| format!("reading {}", input.display()))?;
+    let n = tensors.len();
+    let map: HashMap<String, candle_core::Tensor> = tensors.into_iter().collect();
+    candle_core::safetensors::save(&map, output)?;
+    Ok(n)
 }

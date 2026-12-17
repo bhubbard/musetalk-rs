@@ -4,17 +4,24 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "High-performance CLI for MuseTalk: Real-time high quality lip synchronization in latent space"
+repository.workspace = true
+readme.workspace = true
+description = "CLI for musetalk-rs: audio-driven lip-sync of a talking-head video"
 
 [[bin]]
 name = "musetalk"
 path = "src/main.rs"
 
+[features]
+default = []
+metal = ["musetalk-core/metal"]
+cuda = ["musetalk-core/cuda"]
+accelerate = ["musetalk-core/accelerate"]
+
 [dependencies]
 musetalk-core = { path = "../musetalk-core" }
-clap.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-colored.workspace = true
 anyhow.workspace = true
-indicatif.workspace = true
+candle-core.workspace = true
+clap.workspace = true
+colored.workspace = true
+image.workspace = true

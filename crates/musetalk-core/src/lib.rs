@@ -1,15 +1,35 @@
-pub mod attention;
+//! Pure-Rust MuseTalk v1.5 inference on [candle](https://github.com/huggingface/candle).
+//!
+//! Pipeline: base video -> YuNet face boxes -> 256x256 crops -> SD-VAE latents
+//! (masked lower half + reference) -> Whisper-tiny hidden states windowed per
+//! frame -> single-step UNet at t=0 -> VAE decode -> blend back into the frame.
+
 pub mod audio;
+pub mod blend;
 pub mod config;
 pub mod face;
-pub mod latent;
+pub mod fastvae;
+pub mod models;
 pub mod pipeline;
+pub mod video;
 pub mod weights;
+pub mod whisper;
 
-pub use attention::{CrossAttentionSummary, SpatialAudioAttention};
-pub use audio::{WhisperAudioProcessor, WhisperFrameFeature, WHISPER_EMBED_DIM, WHISPER_SAMPLE_RATE};
-pub use config::MuseTalkConfig;
-pub use face::{FaceBounding, FaceBox};
-pub use latent::{LatentMaskGenerator, LatentTensor, DOWNSCALE_FACTOR, LATENT_CHANNELS};
-pub use pipeline::MuseTalkPipeline;
-pub use weights::{ModelWeightInfo, WeightsManager};
+pub use config::{ModelPaths, SyncOptions};
+pub use face::FaceBox;
+pub use pipeline::{MuseTalk, SyncReport};
+
+use candle_core::Device;
+
+/// Best available device: Metal on Apple Silicon, then CUDA, else CPU.
+pub fn default_device() -> Device {
+    #[cfg(feature = "metal")]
+    if let Ok(d) = Device::new_metal(0) {
+        return d;
+    }
+    #[cfg(feature = "cuda")]
+    if let Ok(d) = Device::new_cuda(0) {
+        return d;
+    }
+    Device::Cpu
+}

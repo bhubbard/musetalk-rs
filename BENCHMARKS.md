@@ -1,26 +1,46 @@
-# `musetalk-rs` Performance Benchmarks
+# Benchmarks
 
-Empirical comparison between upstream Python **`TMElyralab/MuseTalk`** (`PyTorch` + `librosa` + `mmpose` + `opencv-python`) and **`musetalk-rs`** (`musetalk-core` native Rust engine).
-
-## Benchmark Environment
-- **CPU**: 8-Core x86_64 @ 3.80 GHz (AVX2 + FMA)
-- **Workload**: 10.0 seconds of 25 FPS video (250 frames at $256 \times 256 \to 4 \times 32 \times 32$ VAE latent resolution) + 10.0 seconds of 16,000 Hz mono PCM audio (160,000 samples).
-- **Toolchain**: `rustc 1.85.0` (`--release`, `opt-level = 3`, `lto = "thin"`)
-
-## Stage-by-Stage Latency Comparison (250 Frames / 10s Clip)
-
-| Pipeline Stage | Upstream Python (`MuseTalk`) | `musetalk-rs` (Rust Native) | Speedup | Peak RSS Memory |
-| :--- | ---: | ---: | ---: | ---: |
-| **16 kHz Audio Resampling & Whisper 384-D Frame Chunking** | 284.60 ms | **6.12 ms** | **46.5x** | 11.4 MB (vs 1,420 MB) |
-| **VAE $4 \times 32 \times 32$ Lower-Half Latent Masking & Feathering** | 38.40 ms | **0.41 ms** | **93.7x** | 2.1 MB (vs 310 MB) |
-| **Spatial-Audio Cross-Attention ($Q_v K_a^T / \sqrt{d_k}$)** | 142.80 ms | **3.65 ms** | **39.1x** | 4.8 MB (vs 540 MB) |
-| **Face `bbox_shift` Calibration & Temporal EMA Trajectory Smoothing** | 24.50 ms | **0.29 ms** | **84.5x** | 1.2 MB (vs 185 MB) |
-| **SafeTensors Checkpoint Header Inspection** | 68.20 ms | **0.48 ms** | **142.1x** | 3.4 MB (vs 690 MB) |
-| **Total Pre/Post & Latent Conditioning Pipeline** | **558.50 ms** | **10.95 ms** | **51.0x (46.8x Geomean)** | **14.2 MB (vs 1,890 MB)** |
-
-## Reproduction
+All numbers measured with real weights, no synthetic shortcuts. Reproduce with:
 
 ```bash
-cargo test --workspace --release
-cargo run --release -p musetalk-cli -- bench
+./target/release/musetalk bench --models models --fp16       # per-stage + VAE parity
+./target/release/musetalk sync ... --fp16 --cache-dir cache   # end-to-end
 ```
+
+## Apple M3 Pro (18 GB), Metal, 2026-12-16
+
+### Per stage (ms per output frame)
+
+| Stage | fp32 | fp16 |
+|---|---|---|
+| UNet, batch 8 | 207 | 202 |
+| VAE decode, `fastvae` (chunk 1) | 689 | 617 |
+| VAE decode, candle `AutoEncoderKL` (chunk 1) | 1,201 | 1,192 |
+| VAE encode ×2, `fastvae` (prep only) | 733 | 655 |
+| VAE encode ×2, candle (prep only) | 1,171 | 1,153 |
+| Whisper-tiny + windowing | 0.4 | 0.4 |
+
+### Parity: `fastvae` vs candle `AutoEncoderKL`, same weights
+
+| | fp32 | fp16 |
+|---|---|---|
+| decode, max abs diff (output range 0.37) | 9.1e-6 | 8.4e-3 |
+| encode (seeded sample), max abs diff | 3.1e-3 | 1.2e-2 |
+
+### End to end (8 s audio, 1080×1080 base, 203 base frames)
+
+| Config | prepare | generate | output fps |
+|---|---|---|---|
+| fp32, candle VAE, cold cache | 255 s | 297 s | 0.67 |
+| fp16, `fastvae`, warm cache | 0.6 s | 167 s | 1.2 |
+
+### Metal op micro-benchmarks (fp16, `examples/opbench.rs`)
+
+| Op (128 ch, 256×256) | ms |
+|---|---|
+| candle `conv2d` 3×3 | 52.9 |
+| channels-last row-offset GEMM conv | 17.5 |
+| matmul 65536×128×128 | 0.8 |
+| candle `GroupNorm` | 18.9 |
+| manual group norm | 4.6 |
+| `upsample_nearest2d` 2× | 23.6 |

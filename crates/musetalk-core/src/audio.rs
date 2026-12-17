@@ -1,126 +1,171 @@
-use anyhow::{Context, Result};
-use hound::WavReader;
-use serde::{Deserialize, Serialize};
-use std::f32::consts::PI;
+//! Audio loading and Whisper log-mel feature extraction.
+//!
+//! Mirrors Hugging Face `WhisperFeatureExtractor` (used by upstream MuseTalk via
+//! `AutoFeatureExtractor.from_pretrained("openai/whisper-tiny")`):
+//! 30 s zero padding, periodic Hann window, `n_fft = 400`, `hop = 160`,
+//! centered reflect-padded STFT, 80 Slaney mel bins (0–8 kHz), `log10` with
+//! a `1e-10` floor, dynamic range clamp of 8, then `(x + 4) / 4`.
+
+use anyhow::{bail, Context, Result};
+use rustfft::{num_complex::Complex, FftPlanner};
 use std::path::Path;
+use std::process::Command;
 
-pub const WHISPER_SAMPLE_RATE: u32 = 16000;
-pub const WHISPER_EMBED_DIM: usize = 384; // Whisper-tiny feature dimension
+pub const SAMPLE_RATE: usize = 16_000;
+pub const N_FFT: usize = 400;
+pub const HOP_LENGTH: usize = 160;
+pub const N_MELS: usize = 80;
+/// Samples in one 30 s Whisper window.
+pub const CHUNK_SAMPLES: usize = 30 * SAMPLE_RATE;
+/// Mel frames in one 30 s Whisper window.
+pub const CHUNK_FRAMES: usize = CHUNK_SAMPLES / HOP_LENGTH;
 
-/// Whisper phonemic feature vector corresponding to a video frame
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WhisperFrameFeature {
-    pub frame_idx: usize,
-    /// 384-dimensional feature vector representing phonetic context
-    pub features: Vec<f32>,
+/// Decode any audio file ffmpeg understands to mono 16 kHz `f32` PCM.
+pub fn load_audio_16k(path: &Path) -> Result<Vec<f32>> {
+    if !path.exists() {
+        bail!("audio file not found: {}", path.display());
+    }
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(path)
+        .args(["-ac", "1", "-ar", "16000", "-f", "f32le", "-"])
+        .output()
+        .context("failed to run ffmpeg (is it installed and on PATH?)")?;
+    if !out.status.success() {
+        bail!(
+            "ffmpeg failed to decode {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let samples: Vec<f32> = out
+        .stdout
+        .as_chunks::<4>().0.iter()
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    if samples.is_empty() {
+        bail!("{} decoded to zero audio samples", path.display());
+    }
+    Ok(samples)
 }
 
-pub struct WhisperAudioProcessor;
+fn hertz_to_mel_slaney(f: f64) -> f64 {
+    let f_sp = 200.0 / 3.0;
+    let min_log_hz = 1000.0;
+    let min_log_mel = min_log_hz / f_sp;
+    let logstep = 6.4f64.ln() / 27.0;
+    if f >= min_log_hz {
+        min_log_mel + (f / min_log_hz).ln() / logstep
+    } else {
+        f / f_sp
+    }
+}
 
-impl WhisperAudioProcessor {
-    pub fn load_wav<P: AsRef<Path>>(path: P) -> Result<Vec<f32>> {
-        let mut reader = WavReader::open(path.as_ref())
-            .with_context(|| format!("Failed to read WAV file {:?}", path.as_ref()))?;
-        let spec = reader.spec();
-        let channels = spec.channels as usize;
-        let source_rate = spec.sample_rate;
+fn mel_to_hertz_slaney(m: f64) -> f64 {
+    let f_sp = 200.0 / 3.0;
+    let min_log_hz = 1000.0;
+    let min_log_mel = min_log_hz / f_sp;
+    let logstep = 6.4f64.ln() / 27.0;
+    if m >= min_log_mel {
+        min_log_hz * (logstep * (m - min_log_mel)).exp()
+    } else {
+        f_sp * m
+    }
+}
 
-        let raw: Vec<f32> = match spec.sample_format {
-            hound::SampleFormat::Int => {
-                let max = (1i64 << (spec.bits_per_sample - 1)) as f32;
-                reader.samples::<i32>().map(|s| s.unwrap_or(0) as f32 / max).collect()
+/// Slaney-normalised triangular mel filter bank, shape `[n_freqs][n_mels]`.
+pub fn mel_filter_bank(
+    n_freqs: usize,
+    n_mels: usize,
+    fmin: f64,
+    fmax: f64,
+    sr: f64,
+) -> Vec<Vec<f32>> {
+    let mel_min = hertz_to_mel_slaney(fmin);
+    let mel_max = hertz_to_mel_slaney(fmax);
+    let filter_freqs: Vec<f64> = (0..n_mels + 2)
+        .map(|i| {
+            mel_to_hertz_slaney(mel_min + (mel_max - mel_min) * i as f64 / (n_mels + 1) as f64)
+        })
+        .collect();
+    let fft_freqs: Vec<f64> = (0..n_freqs)
+        .map(|i| (sr / 2.0) * i as f64 / (n_freqs - 1) as f64)
+        .collect();
+    let diff: Vec<f64> = filter_freqs.windows(2).map(|w| w[1] - w[0]).collect();
+    let mut bank = vec![vec![0f32; n_mels]; n_freqs];
+    for (fi, &f) in fft_freqs.iter().enumerate() {
+        for m in 0..n_mels {
+            let down = -(filter_freqs[m] - f) / diff[m];
+            let up = (filter_freqs[m + 2] - f) / diff[m + 1];
+            let v = down.min(up).max(0.0);
+            let enorm = 2.0 / (filter_freqs[m + 2] - filter_freqs[m]);
+            bank[fi][m] = (v * enorm) as f32;
+        }
+    }
+    bank
+}
+
+/// Log-mel spectrogram for one 30 s window, row-major `[N_MELS][CHUNK_FRAMES]`.
+///
+/// `samples` longer than 30 s are truncated; shorter ones are zero padded.
+pub fn log_mel_30s(samples: &[f32], filters: &[Vec<f32>]) -> Vec<f32> {
+    let mut wav = vec![0f32; CHUNK_SAMPLES];
+    let n = samples.len().min(CHUNK_SAMPLES);
+    wav[..n].copy_from_slice(&samples[..n]);
+
+    // Centered STFT with numpy-style reflect padding.
+    let pad = N_FFT / 2;
+    let mut padded = Vec::with_capacity(CHUNK_SAMPLES + 2 * pad);
+    for i in (1..=pad).rev() {
+        padded.push(wav[i]);
+    }
+    padded.extend_from_slice(&wav);
+    for i in 0..pad {
+        padded.push(wav[CHUNK_SAMPLES - 2 - i]);
+    }
+
+    let window: Vec<f32> = (0..N_FFT)
+        .map(|i| (0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / N_FFT as f64).cos()) as f32)
+        .collect();
+    let n_freqs = N_FFT / 2 + 1;
+    // HF computes 3001 frames and drops the last one.
+    let n_frames = CHUNK_FRAMES;
+    let fft = FftPlanner::<f32>::new().plan_fft_forward(N_FFT);
+    let mut buf = vec![Complex::new(0f32, 0f32); N_FFT];
+    let mut mel = vec![0f32; N_MELS * n_frames];
+    let mut power = vec![0f32; n_freqs];
+    for t in 0..n_frames {
+        let start = t * HOP_LENGTH;
+        for i in 0..N_FFT {
+            buf[i] = Complex::new(padded[start + i] * window[i], 0.0);
+        }
+        fft.process(&mut buf);
+        for k in 0..n_freqs {
+            power[k] = buf[k].norm_sqr();
+        }
+        for m in 0..N_MELS {
+            let mut acc = 0f32;
+            for k in 0..n_freqs {
+                acc += filters[k][m] * power[k];
             }
-            hound::SampleFormat::Float => reader.samples::<f32>().map(|s| s.unwrap_or(0.0)).collect(),
-        };
-
-        let mono = if channels > 1 {
-            raw.chunks(channels).map(|c| c.iter().sum::<f32>() / channels as f32).collect()
-        } else {
-            raw
-        };
-
-        if source_rate != WHISPER_SAMPLE_RATE {
-            Ok(Self::resample(&mono, source_rate, WHISPER_SAMPLE_RATE))
-        } else {
-            Ok(mono)
+            mel[m * n_frames + t] = acc.max(1e-10).log10();
         }
     }
-
-    pub fn resample(input: &[f32], src_rate: u32, target_rate: u32) -> Vec<f32> {
-        if src_rate == target_rate || input.is_empty() {
-            return input.to_vec();
-        }
-        let ratio = target_rate as f64 / src_rate as f64;
-        let out_len = (input.len() as f64 * ratio).round() as usize;
-        let mut out = Vec::with_capacity(out_len);
-        for i in 0..out_len {
-            let src_idx = i as f64 / ratio;
-            let low = src_idx.floor() as usize;
-            let high = (low + 1).min(input.len().saturating_sub(1));
-            let frac = (src_idx - low as f64) as f32;
-            out.push(input[low] * (1.0 - frac) + input[high] * frac);
-        }
-        out
+    let max = mel.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    for v in mel.iter_mut() {
+        *v = ((*v).max(max - 8.0) + 4.0) / 4.0;
     }
+    mel
+}
 
-    /// Extract Whisper phonemic features chunked per video frame
-    pub fn extract_whisper_features(samples: &[f32], fps: f32) -> Vec<WhisperFrameFeature> {
-        let samples_per_frame = (WHISPER_SAMPLE_RATE as f32 / fps).round() as usize;
-        let total_samples = samples.len();
-        let total_frames = if total_samples == 0 {
-            0
-        } else {
-            ((total_samples as f32) / (samples_per_frame as f32)).ceil() as usize
-        };
-
-        // Window size for Whisper encoder context: 50 frames of audio = ~2 seconds receptive field
-        let window_size = samples_per_frame * 4;
-        let mut features = Vec::with_capacity(total_frames);
-
-        for f in 0..total_frames {
-            let center = f * samples_per_frame + (samples_per_frame / 2);
-            let start = center.saturating_sub(window_size / 2);
-            let end = (start + window_size).min(total_samples);
-
-            let chunk = if start < total_samples {
-                &samples[start..end]
-            } else {
-                &[]
-            };
-
-            let feat = Self::approximate_whisper_embedding(chunk, WHISPER_EMBED_DIM);
-            features.push(WhisperFrameFeature {
-                frame_idx: f,
-                features: feat,
-            });
-        }
-
-        features
-    }
-
-    fn approximate_whisper_embedding(chunk: &[f32], dim: usize) -> Vec<f32> {
-        let mut emb = vec![0.0f32; dim];
-        if chunk.is_empty() {
-            return emb;
-        }
-
-        // Discrete Cosine / Spectral band projection into embedding space
-        let sub_size = (chunk.len() / dim).max(1);
-        for d in 0..dim {
-            let start = (d * sub_size).min(chunk.len());
-            let end = ((d + 1) * sub_size).min(chunk.len());
-            let slice = &chunk[start..end];
-            if !slice.is_empty() {
-                let mut energy = 0.0f32;
-                for (i, &s) in slice.iter().enumerate() {
-                    let w = 0.54 - 0.46 * (2.0 * PI * i as f32 / slice.len() as f32).cos();
-                    energy += (s * w).powi(2);
-                }
-                emb[d] = (1.0 + (energy / slice.len() as f32)).ln();
-            }
-        }
-        emb
-    }
+/// Split audio into 30 s windows and compute a log-mel spectrogram for each,
+/// matching upstream `AudioProcessor.get_audio_feature`.
+pub fn whisper_mel_chunks(samples: &[f32]) -> Vec<Vec<f32>> {
+    let filters = mel_filter_bank(N_FFT / 2 + 1, N_MELS, 0.0, 8000.0, SAMPLE_RATE as f64);
+    samples
+        .chunks(CHUNK_SAMPLES)
+        .map(|seg| log_mel_30s(seg, &filters))
+        .collect()
 }
 
 #[cfg(test)]
@@ -128,10 +173,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_whisper_feature_extraction() {
-        let samples = vec![0.0; 16000]; // 1s
-        let feats = WhisperAudioProcessor::extract_whisper_features(&samples, 25.0);
-        assert_eq!(feats.len(), 25);
-        assert_eq!(feats[0].features.len(), WHISPER_EMBED_DIM);
+    fn mel_bank_shape_and_coverage() {
+        let bank = mel_filter_bank(201, 80, 0.0, 8000.0, 16000.0);
+        assert_eq!(bank.len(), 201);
+        assert_eq!(bank[0].len(), 80);
+        // Every mel filter must have non-zero support.
+        for m in 0..80 {
+            assert!(bank.iter().any(|row| row[m] > 0.0), "empty filter {m}");
+        }
+    }
+
+    #[test]
+    fn log_mel_range_is_normalised() {
+        let tone: Vec<f32> = (0..SAMPLE_RATE)
+            .map(|i| {
+                (2.0 * std::f32::consts::PI * 440.0 * i as f32 / SAMPLE_RATE as f32).sin() * 0.3
+            })
+            .collect();
+        let chunks = whisper_mel_chunks(&tone);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].len(), N_MELS * CHUNK_FRAMES);
+        let max = chunks[0].iter().cloned().fold(f32::MIN, f32::max);
+        let min = chunks[0].iter().cloned().fold(f32::MAX, f32::min);
+        // After clamp to (max - 8) and (x + 4) / 4 the dynamic range is exactly 2.
+        assert!((max - min - 2.0).abs() < 1e-4, "range {}", max - min);
     }
 }

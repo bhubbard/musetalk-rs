@@ -64,4 +64,4 @@ The fast VAE (`fastvae.rs`) computes stride-1 3×3 convolutions as nine contiguo
 
 ## License
 
-MIT (this port). Model weights are under their own licenses: MuseTalk (MIT; check the model card), SD-VAE (CreativeML OpenRAIL-M), Whisper (MIT), YuNet (MIT).
+MIT (this port). Model weights are under their own licenses: MuseTalk 1.5 (model code is MIT and permits commercial inference; weights were trained on HDTF + private dataset — confirm HDTF terms with the [HDTF project](https://github.com/MRzzm/HDTF) and see upstream [Commercial Use FAQ](https://github.com/TMElyralab/MuseTalk#commercial-use-faq)), SD-VAE (CreativeML OpenRAIL-M), Whisper (MIT), YuNet (MIT).
